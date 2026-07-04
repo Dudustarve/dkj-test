@@ -1,0 +1,122 @@
+Magic 271485
+Revision Verdi_O-2018.09-SP2
+
+; Window Layout <x> <y> <width> <height> <signalwidth> <valuewidth>
+viewPort 0 27 1918 670 141 65
+
+; File list:
+; openDirFile [-d delimiter] [-s time_offset] [-rf auto_bus_rule_file] path_name file_name
+openDirFile -d / "" "/home/ICer/ic_prjs/CK_Riscv-master/verification/regress_fun/VCS_introm_riscv_core_Coremark/tb.fsdb"
+
+; file time scale:
+; fileTimeScale ### s|ms|us|ns|ps
+
+; signal spacing:
+signalSpacing 5
+
+; windowTimeUnit is used for zoom, cursor & marker
+; waveform viewport range
+zoom 45856341262.889236 45858123166.504379
+cursor 5187300000.000000
+marker 1900000.000000
+
+; user define markers
+; userMarker time_pos marker_name color linestyle
+; visible top row signal index
+top 14
+; marker line index
+markerPos 39
+
+; event list
+; addEvent event_name event_expression
+; curEvent event_name
+
+
+
+COMPLEX_EVENT_BEGIN
+
+
+COMPLEX_EVENT_END
+
+
+
+; toolbar current search type
+; curSTATUS search_type
+curSTATUS ByChange
+
+
+addGroup "ICache"
+activeDirFile "" "/home/ICer/ic_prjs/CK_Riscv-master/verification/regress_fun/VCS_introm_riscv_core_Coremark/tb.fsdb"
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/stage_if0/pc_i[31:0]
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/icache0/addr_[31:0]
+addSignal -h 15 -holdScope rw_flag_[1:0]
+addSignal -h 15 -holdScope read_data[31:0]
+addSignal -h 15 -holdScope write_data_[31:0]
+addSignal -h 15 -holdScope write_mask_[3:0]
+addSignal -h 15 -holdScope busy
+addSignal -h 15 -holdScope done
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/stage_if0/fq_push_pc[31:0]
+addSignal -h 15 -holdScope fq_push_inst[31:0]
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/icache0/dram_wdata[31:0]
+addSignal -h 15 -holdScope dram_waddr[6:0]
+addGroup "BPUruntime"
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/stage_if0/bp_ret_en
+addSignal -h 15 -holdScope bp_taken
+addGroup "G3"
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/stage_if0/redirect_valid
+addSignal -h 15 -holdScope redirect_pc[31:0]
+addGroup "Icache2AXI"
+addSignal -h 15 /tbtop/sys_clk
+addSignal -h 15 -holdScope sys_rst_n
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_imem_axil_bridge/mem_rw_flag[1:0]
+addSignal -h 15 -holdScope mem_addr[31:0]
+addSignal -h 15 -holdScope mem_read_data[31:0]
+addSignal -h 15 -holdScope mem_write_data[31:0]
+addSignal -h 15 -holdScope mem_busy
+addSignal -h 15 -holdScope mem_done
+addGroup "fetch_queue"
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/fetch_queue0/head_pc_o[31:0]
+addSignal -h 15 -holdScope empty_w
+addSignal -h 15 -holdScope full_w
+addGroup "G6"
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/reg_mem_wb0/wb_pc[31:0]
+addSignal -h 15 /tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/dcache0/rw_flag_[1:0]
+addSignal -h 15 -holdScope addr_[31:0]
+addSignal -h 15 -holdScope read_data[31:0]
+addSignal -h 15 -holdScope write_data_[31:0]
+addSignal -h 15 -holdScope busy
+addSignal -h 15 -holdScope done
+addGroup "G7"
+
+; getSignalForm Scope Hierarchy Status
+; active file of getSignalForm
+activeDirFile "" "/home/ICer/ic_prjs/CK_Riscv-master/verification/regress_fun/VCS_introm_riscv_core_Coremark/tb.fsdb"
+
+GETSIGNALFORM_SCOPE_HIERARCHY_BEGIN
+getSignalForm close
+
+"/cf_math_pkg"
+"/tbtop"
+"/tbtop/U_CHIP_TOP"
+"/tbtop/U_CHIP_TOP/u_riscv_core"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/fetch_queue0"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/reg_mem_wb0"
+
+SCOPE_LIST_BEGIN
+"/cf_math_pkg"
+"/fpnew_pkg"
+"/tbtop"
+"/tbtop/U_CHIP_TOP"
+"/tbtop/U_CHIP_TOP/u_riscv_core"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/fetch_queue0"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/icache0"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/dcache0"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/reg_mem_wb0"
+"/tbtop/U_CHIP_TOP/u_riscv_core/u_riscv_cpu/regfile0"
+SCOPE_LIST_END
+
+GETSIGNALFORM_SCOPE_HIERARCHY_END
+
+

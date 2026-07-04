@@ -1,0 +1,8 @@
+# 所有文件强制使用 LF，禁止 Git 转换换行符
+* text eol=lf
+
+# 二进制文件（图片、编译产物等）不做任何处理
+*.png binary
+*.jpg binary
+*.so binary
+*.o binary

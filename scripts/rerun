@@ -1,0 +1,141 @@
+#!/usr/bin/perl -w
+
+use File::Copy qw(copy cp);
+use Cwd;
+
+#foreach $input (@ARGV){
+#    print "$input\n ";
+#}
+$Mode       = $ARGV[0];
+$Case_path  = $ARGV[1];
+$New_dir    = $ARGV[2];
+#========================
+#copy
+
+$sv_name  = "user.sv";
+$c_name  = "main.c";
+$s_name  = "main.s";
+
+my @CASE_PATH = split /\//, cwd(); 
+#print "||| @CASE_PATH |||\n";
+
+if($Mode ne ''){
+    chdir $New_dir;
+    #print "\n**NO Empty!!!\n";
+    if($Mode eq '-m'){
+        #symlink "../$Case_path/$c_name",'main.c';
+        #symlink "../$Case_path/$s_name",'main.s';
+        symlink "../$Case_path/$sv_name",'user.sv';
+        &c_comple($Case_path);
+        #system "rvgccCom";
+    }
+    elsif($Mode eq '-s'){
+        symlink "../$Case_path/$sv_name",'user.sv';
+        }
+
+} 
+else {
+    my @CASE_RUN_NMAE = split /_/, $CASE_PATH[7];
+    $New_dir = $CASE_PATH[7];
+    if($CASE_RUN_NMAE[1] eq 'introm'){
+        #symlink "../$Case_path/$c_name",'main.c';
+        #symlink "../$Case_path/$s_name",'main.s';
+        symlink "../$Case_path/$sv_name",'user.sv';
+        &c_comple($Case_path);
+        #system "rvgccCom";
+    }
+
+    elsif($CASE_RUN_NMAE[1] eq 'slv'){
+        symlink "../$Case_path/$sv_name",'user.sv';
+    }
+    
+}
+
+copy("./../../testbench/tbtop.v","./") or die "Copy failed: $!";
+copy("./../config/modules_list","./") or die "Copy failed: $!";
+copy("./../config/ext_modules_list","./") or die "Copy failed: $!";
+copy("./../config/sim_config","./") or die "Copy failed: $!";
+
+
+my $fileExist = -e "module_file_list";
+if ( $fileExist ) {
+    unlink qw(module_file_list); 
+#    print "Yes\n"
+}
+#else {
+#    print "No\n"
+#}
+
+open(MODULE_LIST ,"<modules_list") or die "Open modules_list failed: $!";
+@module_line=<MODULE_LIST>;
+foreach $input (@module_line){
+    chomp($input);
+    $input =~ s/\s//g;
+    #print "main:$input\n";
+    $_= $input;
+    s/\:/\//;
+    $MODULE_HEAD_PATH="../../../module/$_";
+    #print "$MODULE_HEAD_PATH\n";
+    &module_list_gen($MODULE_HEAD_PATH);
+}
+close MODULE_LIST;
+
+##==================================
+chmod 0777, 'sim_config';
+$SIM_CFG = qx(./sim_config $New_dir);
+system "vcs $SIM_CFG";
+system "check_log";
+
+
+##==================================
+sub module_list_gen{
+    #print "SUB:$_[0]\n";
+    open(FILE_LIST ,"<$_[0]/file_list") or die "Open file_list failed: $!";
+    open(NEW_LIST,">>module_file_list");
+    @file_line=<FILE_LIST>;
+    foreach $input (@file_line){
+        chomp($input);
+        say NEW_LIST "$_[0]/$input";
+        #print "$_[0]/$input\n";
+    }
+    close NEW_LIST;
+    close FILE_LIST;
+}
+
+# 在对应文件夹里执行make指令，复制程序和数据ROM后执行清理指令
+sub c_comple{
+    my $dest_dir =  $_[0];
+    #chdir("../$dest_dir") or die "Cannot change directory: $!";
+    print("../$dest_dir\n");
+    if (-e "../$dest_dir/Makefile") {
+            system("make -C ../$dest_dir clean");
+        system("make -C ../$dest_dir all");
+        if (-e "../$dest_dir/main_i.verilog") {
+            copy("../$dest_dir/main_i.verilog", 'main_i.verilog') or die "Cannot copy file: $!";
+        } else {
+            die "File main_i.verilog does not exist in ../$dest_dir";
+        }
+        if (-e "../$dest_dir/main_d.verilog") {
+            copy("../$dest_dir/main_d.verilog", 'main_d.verilog') or die "Cannot copy file: $!";
+        } else {
+            # 如果不存在data的初始化文件，就新建一个空文件
+            # 虽然会有x态，但方便调试指令的正确性
+            open(my $fh, ">", "main_d.verilog") or die "File main_d.verilog not exist and Cannot create file: $!";
+            close $fh;
+        }
+        copy("../$dest_dir/main.dis", 'main.dis') or die "Cannot copy file: $!";
+        system("make -C ../$dest_dir clean");
+    } else {
+        # 无makefile，则调用rvgccCom
+        print "Makefile does not exist in ../$dest_dir, running rvgccCom.\n";
+        #symlink "../$Case_path/$c_name",'main.c';
+        symlink "../$Case_path/$s_name",'main.s';
+        system "rvgccCom";
+        system "mv main_s.verilog main_i.verilog";
+        # 新建空的main_d.verilog
+        open(my $fh, ">", "main_d.verilog") or die "File main_d.verilog not exist and Cannot create file: $!";
+        close $fh;
+        
+    }
+
+}

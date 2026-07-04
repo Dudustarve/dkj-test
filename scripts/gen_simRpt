@@ -1,0 +1,94 @@
+#!/usr/bin/perl
+
+use strict;
+use warnings;
+
+my $dir = "./";
+my (@case_dirs, @pass_cases, @fail_confirmed, @fail_suspect);
+
+opendir(my $dh, $dir) or die "can't open the directory: $!\n";
+while (my $entry = readdir($dh)) {
+    next unless $entry =~ /^VCS_/;
+    next unless -d $entry;
+    push @case_dirs, $entry;
+}
+closedir $dh;
+
+@case_dirs = sort @case_dirs;
+
+foreach my $case_dir (@case_dirs) {
+    my $ok_exists   = -e "$case_dir/ok";
+    my $fail_exists = -e "$case_dir/fail";
+    my $log_path    = "$case_dir/vcs.log";
+    my $log_exists  = -e $log_path;
+    my ($fail_hit, $pass_hit) = (0, 0);
+
+    # Do not trust marker files alone: parse vcs.log for stronger evidence.
+    if ($log_exists && -f $log_path && open(my $log_fh, "<", $log_path)) {
+        while (my $line = <$log_fh>) {
+            # Strong match as requested: only "fail " or "Failed/failed".
+            if ($line =~ /(\bfail\s|\bFailed\b|\bfailed\b)/) {
+                $fail_hit = 1;
+            }
+
+            # Strong match as requested: only "pass " or "Passed/passed".
+            if ($line =~ /(\bpass\s|\bPassed\b|\bpassed\b)/) {
+                $pass_hit = 1;
+            }
+
+            last if $fail_hit && $pass_hit;
+        }
+        close $log_fh;
+    }
+
+    # Classification policy:
+    # 1) Any explicit fail evidence => confirmed fail.
+    # 2) Strong pass evidence only when no fail signal exists.
+    # 3) Remaining ambiguous/incomplete results => suspect fail.
+    if ($fail_exists || $fail_hit || ($ok_exists && $fail_exists)) {
+        my @reason;
+        push @reason, "fail_file" if $fail_exists;
+        push @reason, "log_fail_keyword" if $fail_hit;
+        push @reason, "ok_and_fail_conflict" if $ok_exists && $fail_exists;
+        push @fail_confirmed, "$case_dir [" . join(",", @reason) . "]";
+    }
+    elsif ($ok_exists && ($pass_hit || !$log_exists)) {
+        push @pass_cases, $case_dir;
+    }
+    elsif (!$ok_exists && !$fail_exists && $pass_hit && !$fail_hit) {
+        push @pass_cases, "$case_dir [log_only_pass]";
+    }
+    else {
+        my @reason;
+        push @reason, "missing_log" if !$log_exists;
+        push @reason, "ok_without_pass_keyword" if $ok_exists && !$pass_hit;
+        push @reason, "no_ok_no_fail_marker" if !$ok_exists && !$fail_exists;
+        push @reason, "no_pass_evidence" if !$pass_hit;
+        push @fail_suspect, "$case_dir [" . join(",", @reason) . "]";
+    }
+}
+
+print "\n\n";
+print "  \t=============== PASS ===============\n";
+foreach my $file_name (@pass_cases) {
+    print " *\t $file_name\n";
+}
+
+print "\n";
+print "  \t=========== FAIL (CONFIRMED) ========\n";
+foreach my $file_name (@fail_confirmed) {
+    print " *\t $file_name\n";
+}
+
+print "\n";
+print "  \t=========== FAIL (SUSPECT) =========\n";
+foreach my $file_name (@fail_suspect) {
+    print " *\t $file_name\n";
+}
+
+print "\n";
+print "  \tSummary: PASS=" . scalar(@pass_cases)
+    . ", FAIL_CONFIRMED=" . scalar(@fail_confirmed)
+    . ", FAIL_SUSPECT=" . scalar(@fail_suspect) . "\n\n";
+
+
