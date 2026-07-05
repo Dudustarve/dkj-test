@@ -54,6 +54,7 @@ module stage_if #(
     input  wire [`MemAddrBus] redirect_pc,
     input  wire               fetch_block,
     input  wire               fq_push_ready,
+    input  wire               fq_push_two_ready,
     input  wire               mem_new_exc_flush,
 
     // ICache request outputs
@@ -69,6 +70,17 @@ module stage_if #(
     output reg  [`PredTargetBus] fq_push_pred_target,
     output reg                fq_push_ret_site_hit,
     output reg  [`PredIndexBus] fq_push_pred_index,
+    // Optional second push packet output.  It is used only for conservative
+    // C+C dual-push cases where the first C instruction cannot redirect.
+    output reg                fq_push1_valid,
+    output reg  [`InstAddrBus] fq_push1_pc,
+    output reg  [   `InstBus] fq_push1_inst,
+    output reg                fq_push1_is_compressed,
+    output reg                fq_push1_pred_en,
+    output reg                fq_push1_pred_taken,
+    output reg  [`PredTargetBus] fq_push1_pred_target,
+    output reg                fq_push1_ret_site_hit,
+    output reg  [`PredIndexBus] fq_push1_pred_index,
     // Branch predictor fetch port
     output reg                bp_fetch_en,
     output reg  [`InstAddrBus] bp_fetch_pc,
@@ -91,6 +103,41 @@ module stage_if #(
         input [RM_PTR_W-1:0] p;
         begin
             rm_inc = (p == REQ_META_DEPTH - 1) ? {RM_PTR_W{1'b0}} : (p + 1'b1);
+        end
+    endfunction
+
+    // Conservative control-flow detector for 16-bit compressed instructions.
+    // Used only to decide whether it is safe to push the following high-half C
+    // instruction in the same cycle.  If the first C can redirect control flow,
+    // we do NOT dual-push the fall-through packet.
+    function is_c_control;
+        input [15:0] cinst;
+        begin
+            is_c_control = 1'b0;
+
+            case (cinst[1:0])
+                2'b01: begin
+                    case (cinst[15:13])
+                        3'b001, // c.jal, RV32C
+                        3'b101, // c.j
+                        3'b110, // c.beqz
+                        3'b111: // c.bnez
+                            is_c_control = 1'b1;
+                        default: begin
+                        end
+                    endcase
+                end
+
+                2'b10: begin
+                    // c.jr/c.jalr/c.ebreak have quadrant=2, funct3=100, rs2=0.
+                    // c.mv/c.add with rs2!=0 are not treated as control flow.
+                    if ((cinst[15:13] == 3'b100) && (cinst[6:2] == 5'b00000))
+                        is_c_control = 1'b1;
+                end
+
+                default: begin
+                end
+            endcase
         end
     endfunction
 
@@ -143,8 +190,33 @@ module stage_if #(
 
     wire external_flush_event = redirect_valid || mem_new_exc_flush;
 
-    // Normal buffered packet push path.
-    wire buf_push_fire = inst_packet_valid && fq_push_ready && !external_flush_event;
+    // Buffered C+C dual-push path.  This is deliberately conservative:
+    // only push the high-half C together with the low-half C when the low-half
+    // C cannot redirect control flow.  The second packet carries no prediction
+    // metadata because there is only one BTB lookup port.
+    wire word0_low_is_c = word0_valid_r && !half_sel_r && (word0_data_r[1:0] != 2'b11);
+    wire word0_high_is_c = word0_valid_r && !half_sel_r && (word0_data_r[17:16] != 2'b11);
+    wire word0_low_c_noncontrol = !is_c_control(word0_data_r[15:0]);
+    wire word0_high_c_noncontrol = !is_c_control(word0_data_r[31:16]);
+
+    // Step3 safety rule:
+    // Do not dual-push when the HIGH-half C instruction is a control-flow
+    // instruction either.  The second packet has no BTB metadata because this
+    // IF stage has only one predictor lookup port.  If the high-half C is a
+    // branch/jump/return/ebreak and we push it as packet1 with pred_en=0, it
+    // will redirect in ID and flush the frontend, which was observed to erase
+    // the benefit of dual push.
+    wire dual_cc_fire =
+        word0_low_is_c &&
+        word0_high_is_c &&
+        word0_low_c_noncontrol &&
+        word0_high_c_noncontrol &&
+        fq_push_two_ready &&
+        !external_flush_event;
+
+    // Normal buffered packet push path.  It is suppressed when the conservative
+    // buffered C+C dual-push path consumes the whole word in this cycle.
+    wire buf_push_fire = inst_packet_valid && fq_push_ready && !external_flush_event && !dual_cc_fire;
 
     // A response that matches the current request stream before considering
     // an IF-predicted redirect generated in this cycle.
@@ -165,15 +237,37 @@ module stage_if #(
         fq_push_ready &&
         (mem_data_i[1:0] == 2'b11);
 
+    wire resp_low_is_c = (mem_data_i[1:0] != 2'b11);
+    wire resp_high_is_c = (mem_data_i[17:16] != 2'b11);
+    wire resp_low_c_noncontrol = !is_c_control(mem_data_i[15:0]);
+    wire resp_high_c_noncontrol = !is_c_control(mem_data_i[31:16]);
+
+    // Response C+C dual-push path.  If the returned word contains two C
+    // instructions and neither C instruction is a control-flow instruction,
+    // push both packets in the same cycle and consume the whole word.  If the
+    // high-half C is control-flow, fall back to direct16lo so that it will be
+    // pushed later through the normal predictor lookup path.
+    wire direct16cc_fire =
+        cache_resp_base &&
+        !word0_valid_r &&
+        !half_sel_r &&
+        fq_push_two_ready &&
+        resp_low_is_c &&
+        resp_high_is_c &&
+        resp_low_c_noncontrol &&
+        resp_high_c_noncontrol;
+
     // Fast path for a low-half compressed instruction. Unlike direct32, this
     // still keeps the returned word in word0 because the high halfword has not
-    // been consumed yet. The next packet will start at rm_head_pc + 2.
+    // been consumed yet. The next packet will start at rm_head_pc + 2.  It is
+    // suppressed when direct16cc_fire consumes both halves in the same cycle.
     wire direct16lo_fire =
         cache_resp_base &&
         !word0_valid_r &&
         !half_sel_r &&
         fq_push_ready &&
-        (mem_data_i[1:0] != 2'b11);
+        resp_low_is_c &&
+        !direct16cc_fire;
 
     // Fast path for a 32-bit instruction that starts at the high halfword of
     // word0. When the next word response arrives in this cycle, assemble the
@@ -188,8 +282,11 @@ module stage_if #(
         fq_push_ready &&
         (rm_head_pc == (word0_pc_r + 32'd4));
 
-    wire inst_push_fire = buf_push_fire || direct32_fire || direct16lo_fire || direct32hi_fire;
-    wire pred_redirect_fire = inst_push_fire && bp_ret_en && bp_taken;
+    wire dual_push_fire = dual_cc_fire || direct16cc_fire;
+    wire inst_push_fire = buf_push_fire || dual_cc_fire || direct32_fire || direct16lo_fire || direct16cc_fire || direct32hi_fire;
+    // Conservative C+C dual-push is only allowed when the first C cannot
+    // redirect, so it must not trigger a BTB predicted redirect.
+    wire pred_redirect_fire = inst_push_fire && !dual_push_fire && bp_ret_en && bp_taken;
     wire flush_event = external_flush_event || pred_redirect_fire;
 
     wire [STALE_W-1:0] rm_cnt_ext = {{(STALE_W-RM_CNT_W){1'b0}}, rm_cnt};
@@ -206,7 +303,7 @@ module stage_if #(
     // a special next-state path. None of them should also take the generic
     // response-to-buffer path.
     wire cache_resp_to_buffer =
-        cache_resp_valid && !direct32_fire && !direct16lo_fire && !direct32hi_fire;
+        cache_resp_valid && !direct32_fire && !direct16lo_fire && !direct16cc_fire && !direct32hi_fire;
 
     wire [STALE_W-1:0] rm_cnt_budget = {{(STALE_W-RM_CNT_W){1'b0}}, rm_cnt};
     wire [STALE_W-1:0] word_cnt_budget = {{(STALE_W-2){1'b0}}, word_valid_count};
@@ -217,6 +314,8 @@ module stage_if #(
     // direct32hi pops one request metadata entry and keeps one live word0 entry,
     // so total buffered occupancy decreases by one.
     wire direct32hi_releases_budget = direct32hi_fire;
+    wire direct16cc_releases_budget = direct16cc_fire;
+    wire dual_cc_releases_budget = dual_cc_fire;
     // direct16lo is net-neutral for this budget: it pops one request metadata
     // entry but creates one live word0 entry, so it is intentionally not counted
     // as releasing capacity.
@@ -224,7 +323,9 @@ module stage_if #(
     wire [STALE_W-1:0] release_budget =
         {{(STALE_W-1){1'b0}}, buf_push_releases_word} +
         {{(STALE_W-1){1'b0}}, direct32_releases_budget} +
-        {{(STALE_W-1){1'b0}}, direct32hi_releases_budget};
+        {{(STALE_W-1){1'b0}}, direct32hi_releases_budget} +
+        {{(STALE_W-1){1'b0}}, direct16cc_releases_budget} +
+        {{(STALE_W-1){1'b0}}, dual_cc_releases_budget};
 
     wire [STALE_W-1:0] budget_after_consume =
         rm_cnt_budget + word_cnt_budget - release_budget;
@@ -244,6 +345,8 @@ module stage_if #(
     reg [63:0] perf_buf_push;
     reg [63:0] perf_direct32_fire;
     reg [63:0] perf_direct16lo_fire;
+    reg [63:0] perf_direct16cc_fire;
+    reg [63:0] perf_dual_cc_fire;
     reg [63:0] perf_direct32hi_fire;
     reg [63:0] perf_mem_done;
     reg [63:0] perf_cache_resp_valid;
@@ -259,6 +362,8 @@ module stage_if #(
     reg [63:0] perf_external_flush;
     reg [63:0] perf_direct_32_opportunity;
     reg [63:0] perf_direct_16lo_opportunity;
+    reg [63:0] perf_direct_16cc_opportunity;
+    reg [63:0] perf_dual_cc_opportunity;
     reg [63:0] perf_direct_32hi_opportunity;
     reg [63:0] perf_resp_drop_pred_flush;
     reg [63:0] perf_resp_drop_ext_flush;
@@ -314,12 +419,31 @@ module stage_if #(
         fq_push_ready &&
         (mem_data_i[1:0] == 2'b11);
 
+    wire sim_direct_16cc_opportunity =
+        cache_resp_base &&
+        !word0_valid_r &&
+        !half_sel_r &&
+        fq_push_two_ready &&
+        resp_low_is_c &&
+        resp_high_is_c &&
+        resp_low_c_noncontrol &&
+        resp_high_c_noncontrol;
+
     wire sim_direct_16lo_opportunity =
         cache_resp_base &&
         !word0_valid_r &&
         !half_sel_r &&
         fq_push_ready &&
-        (mem_data_i[1:0] != 2'b11);
+        resp_low_is_c &&
+        !direct16cc_fire;
+
+    wire sim_dual_cc_opportunity =
+        word0_low_is_c &&
+        word0_high_is_c &&
+        word0_low_c_noncontrol &&
+        word0_high_c_noncontrol &&
+        fq_push_two_ready &&
+        !external_flush_event;
 
     wire sim_direct_32hi_opportunity =
         cache_resp_base &&
@@ -333,12 +457,31 @@ module stage_if #(
     // Response matched current epoch but is thrown away by a predicted redirect
     // generated by a buffered packet in the same cycle. Direct32 is not counted
     // as dropped because that response is actually pushed to fetch_queue.
+    wire sim_direct16cc_high_ctrl_block =
+        cache_resp_base &&
+        !word0_valid_r &&
+        !half_sel_r &&
+        fq_push_two_ready &&
+        resp_low_is_c &&
+        resp_high_is_c &&
+        resp_low_c_noncontrol &&
+        !resp_high_c_noncontrol;
+
+    wire sim_dual_cc_high_ctrl_block =
+        word0_low_is_c &&
+        word0_high_is_c &&
+        word0_low_c_noncontrol &&
+        !word0_high_c_noncontrol &&
+        fq_push_two_ready &&
+        !external_flush_event;
+
     wire sim_resp_drop_pred_flush =
         cache_resp_match_no_flush &&
         !external_flush_event &&
         pred_redirect_fire &&
         !direct32_fire &&
         !direct16lo_fire &&
+        !direct16cc_fire &&
         !direct32hi_fire;
 
     wire sim_resp_drop_ext_flush =
@@ -352,6 +495,8 @@ module stage_if #(
             perf_buf_push             <= 64'd0;
             perf_direct32_fire        <= 64'd0;
             perf_direct16lo_fire      <= 64'd0;
+            perf_direct16cc_fire      <= 64'd0;
+            perf_dual_cc_fire         <= 64'd0;
             perf_direct32hi_fire      <= 64'd0;
             perf_mem_done             <= 64'd0;
             perf_cache_resp_valid     <= 64'd0;
@@ -367,6 +512,8 @@ module stage_if #(
             perf_external_flush       <= 64'd0;
             perf_direct_32_opportunity <= 64'd0;
             perf_direct_16lo_opportunity <= 64'd0;
+            perf_direct_16cc_opportunity <= 64'd0;
+            perf_dual_cc_opportunity <= 64'd0;
             perf_direct_32hi_opportunity <= 64'd0;
             perf_resp_drop_pred_flush <= 64'd0;
             perf_resp_drop_ext_flush  <= 64'd0;
@@ -387,6 +534,12 @@ module stage_if #(
 
             if (direct16lo_fire)
                 perf_direct16lo_fire <= perf_direct16lo_fire + 64'd1;
+
+            if (direct16cc_fire)
+                perf_direct16cc_fire <= perf_direct16cc_fire + 64'd1;
+
+            if (dual_cc_fire)
+                perf_dual_cc_fire <= perf_dual_cc_fire + 64'd1;
 
             if (direct32hi_fire)
                 perf_direct32hi_fire <= perf_direct32hi_fire + 64'd1;
@@ -433,6 +586,12 @@ module stage_if #(
             if (sim_direct_16lo_opportunity)
                 perf_direct_16lo_opportunity <= perf_direct_16lo_opportunity + 64'd1;
 
+            if (sim_direct_16cc_opportunity)
+                perf_direct_16cc_opportunity <= perf_direct_16cc_opportunity + 64'd1;
+
+            if (sim_dual_cc_opportunity)
+                perf_dual_cc_opportunity <= perf_dual_cc_opportunity + 64'd1;
+
             if (sim_direct_32hi_opportunity)
                 perf_direct_32hi_opportunity <= perf_direct_32hi_opportunity + 64'd1;
 
@@ -453,6 +612,8 @@ module stage_if #(
         $display("buf_push               = %0d", perf_buf_push);
         $display("direct32_fire          = %0d", perf_direct32_fire);
         $display("direct16lo_fire        = %0d", perf_direct16lo_fire);
+        $display("direct16cc_fire        = %0d", perf_direct16cc_fire);
+        $display("dual_cc_fire           = %0d", perf_dual_cc_fire);
         $display("direct32hi_fire        = %0d", perf_direct32hi_fire);
         $display("mem_done               = %0d", perf_mem_done);
         $display("cache_resp_valid       = %0d", perf_cache_resp_valid);
@@ -468,6 +629,8 @@ module stage_if #(
         $display("external_flush         = %0d", perf_external_flush);
         $display("direct_32_opportunity  = %0d", perf_direct_32_opportunity);
         $display("direct_16lo_opportunity= %0d", perf_direct_16lo_opportunity);
+        $display("direct_16cc_opportunity= %0d", perf_direct_16cc_opportunity);
+        $display("dual_cc_opportunity    = %0d", perf_dual_cc_opportunity);
         $display("direct_32hi_opportunity= %0d", perf_direct_32hi_opportunity);
         $display("resp_drop_pred_flush   = %0d", perf_resp_drop_pred_flush);
         $display("resp_drop_ext_flush    = %0d", perf_resp_drop_ext_flush);
@@ -527,8 +690,25 @@ module stage_if #(
             end
         end
 
+        if (dual_cc_fire) begin
+            // Push both low-half C and high-half C from word0.  The whole
+            // current word is consumed, so advance to word1 if present.
+            word0_valid_n = word1_valid_r;
+            word0_pc_n = word1_pc_r;
+            word0_data_n = word1_data_r;
+            word1_valid_n = 1'b0;
+            half_sel_n = 1'b0;
+            frontend_next_inst_pc_n = word0_pc_r + 32'd4;
+        end
+
         if (direct32_fire) begin
             // The response is consumed directly and does not enter word0.
+            frontend_next_inst_pc_n = rm_head_pc + 32'd4;
+        end
+
+        if (direct16cc_fire) begin
+            // The response contains two safe fall-through C instructions.
+            // Both are pushed now, and the whole returned word is consumed.
             frontend_next_inst_pc_n = rm_head_pc + 32'd4;
         end
 
@@ -579,6 +759,15 @@ module stage_if #(
         fq_push_pred_target = 32'b0;
         fq_push_ret_site_hit = 1'b0;
         fq_push_pred_index = 5'b0;
+        fq_push1_valid = 1'b0;
+        fq_push1_pc = 32'b0;
+        fq_push1_inst = 32'b0;
+        fq_push1_is_compressed = 1'b0;
+        fq_push1_pred_en = 1'b0;
+        fq_push1_pred_taken = 1'b0;
+        fq_push1_pred_target = 32'b0;
+        fq_push1_ret_site_hit = 1'b0;
+        fq_push1_pred_index = 5'b0;
         bp_fetch_en = 1'b0;
         bp_fetch_pc = 32'b0;
         if_pending_valid_o = 1'b0;
@@ -592,23 +781,36 @@ module stage_if #(
             end
 
             if (inst_push_fire) begin
-                bp_fetch_en = 1'b1;
+                bp_fetch_en = dual_push_fire ? 1'b0 : 1'b1;
                 bp_fetch_pc = direct32hi_fire ? inst_pc :
-                              ((direct32_fire || direct16lo_fire) ? rm_head_pc : inst_pc);
+                              ((direct32_fire || direct16lo_fire || direct16cc_fire) ? rm_head_pc : inst_pc);
 
                 fq_push_valid = 1'b1;
                 fq_push_pc = direct32hi_fire ? inst_pc :
-                             ((direct32_fire || direct16lo_fire) ? rm_head_pc : inst_pc);
+                             ((direct32_fire || direct16lo_fire || direct16cc_fire) ? rm_head_pc : inst_pc);
                 fq_push_inst = direct32hi_fire ? {mem_data_i[15:0], word0_data_r[31:16]} :
                                (direct32_fire ? mem_data_i :
-                               (direct16lo_fire ? {16'b0, mem_data_i[15:0]} : inst_raw));
-                fq_push_is_compressed = direct16lo_fire ? 1'b1 :
+                               ((direct16lo_fire || direct16cc_fire) ? {16'b0, mem_data_i[15:0]} : inst_raw));
+                fq_push_is_compressed = (direct16lo_fire || direct16cc_fire) ? 1'b1 :
                                         ((direct32_fire || direct32hi_fire) ? 1'b0 : inst_is_compressed);
-                fq_push_pred_en = bp_ret_en;
-                fq_push_pred_taken = bp_taken;
-                fq_push_pred_target = bp_ret_pc;
-                fq_push_ret_site_hit = bp_ret_site_hit;
-                fq_push_pred_index = bp_ret_index;
+                fq_push_pred_en = dual_push_fire ? 1'b0 : bp_ret_en;
+                fq_push_pred_taken = dual_push_fire ? 1'b0 : bp_taken;
+                fq_push_pred_target = dual_push_fire ? 32'b0 : bp_ret_pc;
+                fq_push_ret_site_hit = dual_push_fire ? 1'b0 : bp_ret_site_hit;
+                fq_push_pred_index = dual_push_fire ? 5'b0 : bp_ret_index;
+
+                if (direct16cc_fire || dual_cc_fire) begin
+                    fq_push1_valid = 1'b1;
+                    fq_push1_pc = (direct16cc_fire ? rm_head_pc : word0_pc_r) + 32'd2;
+                    fq_push1_inst = direct16cc_fire ? {16'b0, mem_data_i[31:16]}
+                                                    : {16'b0, word0_data_r[31:16]};
+                    fq_push1_is_compressed = 1'b1;
+                    fq_push1_pred_en = 1'b0;
+                    fq_push1_pred_taken = 1'b0;
+                    fq_push1_pred_target = 32'b0;
+                    fq_push1_ret_site_hit = 1'b0;
+                    fq_push1_pred_index = 5'b0;
+                end
             end
 
             if (word0_valid_r || !rm_empty) begin
@@ -717,6 +919,19 @@ module stage_if #(
                 $display("ASSERTION FAIL [stage_if]: fetch word buffer overflow risk.");
             if (mem_done && stale_count == 0 && rm_empty && !flush_event)
                 $display("ASSERTION FAIL [stage_if]: mem_done with no matching request.");
+            if (fq_push1_valid) begin
+                if (!fq_push_valid)
+                    $display("ASSERTION FAIL [stage_if]: push1 without push0.");
+                if (!fq_push_is_compressed || !fq_push1_is_compressed)
+                    $display("ASSERTION FAIL [stage_if]: dual push must be C+C, pc0=%h pc1=%h inst0=%h inst1=%h",
+                             fq_push_pc, fq_push1_pc, fq_push_inst, fq_push1_inst);
+                if (fq_push1_pc != fq_push_pc + 32'd2)
+                    $display("ASSERTION FAIL [stage_if]: dual push PC order error, pc0=%h pc1=%h",
+                             fq_push_pc, fq_push1_pc);
+                if (fq_push_inst[31:16] != 16'b0 || fq_push1_inst[31:16] != 16'b0)
+                    $display("ASSERTION FAIL [stage_if]: dual pushed C raw high16 must be zero, inst0=%h inst1=%h",
+                             fq_push_inst, fq_push1_inst);
+            end
         end
     end
     // synopsys translate_on

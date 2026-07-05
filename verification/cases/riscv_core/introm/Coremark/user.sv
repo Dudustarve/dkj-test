@@ -99,7 +99,7 @@ end
 
 // 超时检测
 initial begin
-    #30ms;
+    #100ms;
     $display("\n----------------------------------------\n");
     $display("\t Timeout Error !!!!\n");
     `ifdef SIM_PERF

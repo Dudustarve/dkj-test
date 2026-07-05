@@ -1,3 +1,4 @@
+
 `timescale 1ns/1ps
 
 `include "defines.v"
@@ -311,6 +312,16 @@ module riscv_cpu (
     wire [`InstAddrBus] ifq_push_pc;
     wire [`InstBus] ifq_push_inst;
     wire ifq_push_is_compressed;
+    wire ifq_push_two_ready;
+    wire ifq_push1_valid;
+    wire [`InstAddrBus] ifq_push1_pc;
+    wire [`InstBus] ifq_push1_inst;
+    wire ifq_push1_is_compressed;
+    wire ifq_push1_pred_en;
+    wire ifq_push1_pred_taken;
+    wire [`PredTargetBus] ifq_push1_pred_target;
+    wire ifq_push1_ret_site_hit;
+    wire [`PredIndexBus] ifq_push1_pred_index;
     wire ifq_push_pred_en;
     wire ifq_push_pred_taken;
     wire [`PredTargetBus] ifq_push_pred_target;
@@ -756,87 +767,7 @@ module riscv_cpu (
     assign ifq_push_fire = ifq_push_valid && ifq_push_ready;
     assign ifq_pop_ready = id_allowin;
     assign ifq_pop_fire = ifq_pop_valid && ifq_pop_ready;
-`ifdef SIM_PERF
 
-reg [63:0] perf_cpu_cycle;
-reg [63:0] perf_wb_retire;
-reg [63:0] perf_id_fire;
-reg [63:0] perf_ifq_push;
-reg [63:0] perf_ifq_pop;
-reg [63:0] perf_ifq_push_c;
-reg [63:0] perf_ifq_empty_when_id_can_take;
-reg [63:0] perf_frontend_hold;
-reg [63:0] perf_id_redirect;
-reg [63:0] perf_wb_redirect;
-reg [63:0] perf_mem_exc_flush;
-
-always @(posedge clk) begin
-    if (rst) begin
-        perf_cpu_cycle                 <= 64'd0;
-        perf_wb_retire                 <= 64'd0;
-        perf_id_fire                   <= 64'd0;
-        perf_ifq_push                  <= 64'd0;
-        perf_ifq_pop                   <= 64'd0;
-        perf_ifq_push_c                <= 64'd0;
-        perf_ifq_empty_when_id_can_take <= 64'd0;
-        perf_frontend_hold             <= 64'd0;
-        perf_id_redirect               <= 64'd0;
-        perf_wb_redirect               <= 64'd0;
-        perf_mem_exc_flush             <= 64'd0;
-    end else begin
-        perf_cpu_cycle <= perf_cpu_cycle + 64'd1;
-
-        if (wb_valid && !wb_exc_valid)
-            perf_wb_retire <= perf_wb_retire + 64'd1;
-
-        if (id_fire)
-            perf_id_fire <= perf_id_fire + 64'd1;
-
-        if (ifq_push_fire)
-            perf_ifq_push <= perf_ifq_push + 64'd1;
-
-        if (ifq_pop_fire)
-            perf_ifq_pop <= perf_ifq_pop + 64'd1;
-
-        if (ifq_push_fire && ifq_push_is_compressed)
-            perf_ifq_push_c <= perf_ifq_push_c + 64'd1;
-
-        if (!ifq_pop_valid && id_allowin && !front_end_hold)
-            perf_ifq_empty_when_id_can_take <= perf_ifq_empty_when_id_can_take + 64'd1;
-
-        if (front_end_hold)
-            perf_frontend_hold <= perf_frontend_hold + 64'd1;
-
-        if (id_redirect_valid)
-            perf_id_redirect <= perf_id_redirect + 64'd1;
-
-        if (wb_redirect_valid)
-            perf_wb_redirect <= perf_wb_redirect + 64'd1;
-
-        if (mem_new_exc_flush)
-            perf_mem_exc_flush <= perf_mem_exc_flush + 64'd1;
-    end
-end
-
-task perf_dump;
-begin
-    $display("========== CPU PERF ==========");
-    $display("cycle                    = %0d", perf_cpu_cycle);
-    $display("wb_retire                = %0d", perf_wb_retire);
-    $display("id_fire                  = %0d", perf_id_fire);
-    $display("ifq_push                 = %0d", perf_ifq_push);
-    $display("ifq_pop                  = %0d", perf_ifq_pop);
-    $display("ifq_push_c               = %0d", perf_ifq_push_c);
-    $display("ifq_empty_id_can_take    = %0d", perf_ifq_empty_when_id_can_take);
-    $display("frontend_hold            = %0d", perf_frontend_hold);
-    $display("id_redirect              = %0d", perf_id_redirect);
-    $display("wb_redirect              = %0d", perf_wb_redirect);
-    $display("mem_exc_flush            = %0d", perf_mem_exc_flush);
-    $display("==============================");
-end
-endtask
-
-`endif
     // PC advances on the ISSUE side (when icache accepts a new request),
     // not on the response/push side.  This is critical for sustaining
     // 1 inst/cycle with synchronous-SRAM icache.
@@ -874,6 +805,7 @@ endtask
         .redirect_pc(if_redirect_pc),
         .fetch_block(front_end_hold), 
         .fq_push_ready(ifq_push_ready),
+        .fq_push_two_ready(ifq_push_two_ready),
         .mem_new_exc_flush(mem_new_exc_flush),
         .mem_re(icache_rwe[0]),
         .mem_addr_o(icache_addr),
@@ -886,6 +818,15 @@ endtask
         .fq_push_pred_target(ifq_push_pred_target),
         .fq_push_ret_site_hit(ifq_push_ret_site_hit),
         .fq_push_pred_index(ifq_push_pred_index),
+        .fq_push1_valid(ifq_push1_valid),
+        .fq_push1_pc(ifq_push1_pc),
+        .fq_push1_inst(ifq_push1_inst),
+        .fq_push1_is_compressed(ifq_push1_is_compressed),
+        .fq_push1_pred_en(ifq_push1_pred_en),
+        .fq_push1_pred_taken(ifq_push1_pred_taken),
+        .fq_push1_pred_target(ifq_push1_pred_target),
+        .fq_push1_ret_site_hit(ifq_push1_ret_site_hit),
+        .fq_push1_pred_index(ifq_push1_pred_index),
         .bp_fetch_en(bp_fetch_en),
         .bp_fetch_pc(bp_fetch_pc),
         .if_pending_valid_o(if_pending_valid),
@@ -904,6 +845,7 @@ endtask
         .flush_i(flush_if_id),
         .push_valid(ifq_push_valid),
         .push_ready(ifq_push_ready),
+        .push_two_ready(ifq_push_two_ready),
         .push_pc(ifq_push_pc),
         .push_inst(ifq_push_inst),
         .push_is_compressed(ifq_push_is_compressed),
@@ -912,6 +854,15 @@ endtask
         .push_pred_target(ifq_push_pred_target),
         .push_ret_site_hit(ifq_push_ret_site_hit),
         .push_pred_index(ifq_push_pred_index),
+        .push1_valid(ifq_push1_valid),
+        .push1_pc(ifq_push1_pc),
+        .push1_inst(ifq_push1_inst),
+        .push1_is_compressed(ifq_push1_is_compressed),
+        .push1_pred_en(ifq_push1_pred_en),
+        .push1_pred_taken(ifq_push1_pred_taken),
+        .push1_pred_target(ifq_push1_pred_target),
+        .push1_ret_site_hit(ifq_push1_ret_site_hit),
+        .push1_pred_index(ifq_push1_pred_index),
         .pop_valid(ifq_pop_valid),
         .pop_ready(ifq_pop_ready),
         .pop_pc(ifq_pop_pc),
@@ -1673,6 +1624,14 @@ endtask
             if (ifq_push_valid && ifq_push_is_compressed && ifq_push_inst[31:16] != 16'b0) begin
                 $display("ASSERTION FAIL [IF]: compressed raw_inst upper 16 bits not zero, inst=%h", ifq_push_inst);
             end
+            if (ifq_push1_valid) begin
+                if (!ifq_push_valid)
+                    $display("ASSERTION FAIL [IF]: push1 asserted without push0, pc1=%h inst1=%h", ifq_push1_pc, ifq_push1_inst);
+                if (!ifq_push1_is_compressed || ifq_push1_inst[31:16] != 16'b0)
+                    $display("ASSERTION FAIL [IF]: push1 must be raw compressed packet, pc=%h inst=%h", ifq_push1_pc, ifq_push1_inst);
+                if (ifq_push1_pc != ifq_push_pc + 32'd2)
+                    $display("ASSERTION FAIL [IF]: push1 PC must follow push0 by 2, pc0=%h pc1=%h", ifq_push_pc, ifq_push1_pc);
+            end
             if (wb_redirect_valid && id_redirect_valid && if_redirect_pc != wb_redirect_pc) begin
                 $display("ASSERTION FAIL [IF]: WB redirect must have priority over ID redirect.");
             end
@@ -2118,6 +2077,105 @@ endtask
     // 8) bp_mispredict_total = bp_pred_error + bp_target_error
     // 9) interrupt_total = interrupt_mei + interrupt_msi + interrupt_mti
     // 10) trap_total = sync_exception + interrupt_total
+`endif
+
+
+`ifdef SIM_PERF
+    // =====================================================================
+    // CPU-level performance counters for simulation.
+    // CPU-level performance counters for simulation.  push0/push1 are
+    // counted separately so conservative C+C dual-push efficiency can be seen.
+    // =====================================================================
+    reg [63:0] perf_cpu_cycle;
+    reg [63:0] perf_wb_retire;
+    reg [63:0] perf_id_fire;
+    reg [63:0] perf_ifq_push0;
+    reg [63:0] perf_ifq_push1;
+    reg [63:0] perf_ifq_pop;
+    reg [63:0] perf_ifq_push_c;
+    reg [63:0] perf_ifq_empty_when_id_can_take;
+    reg [63:0] perf_frontend_hold;
+    reg [63:0] perf_id_redirect;
+    reg [63:0] perf_wb_redirect;
+    reg [63:0] perf_mem_exc_flush;
+
+    wire ifq_push1_fire_perf = ifq_push_valid && ifq_push1_valid && ifq_push_two_ready;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            perf_cpu_cycle                  <= 64'd0;
+            perf_wb_retire                  <= 64'd0;
+            perf_id_fire                    <= 64'd0;
+            perf_ifq_push0                  <= 64'd0;
+            perf_ifq_push1                  <= 64'd0;
+            perf_ifq_pop                    <= 64'd0;
+            perf_ifq_push_c                 <= 64'd0;
+            perf_ifq_empty_when_id_can_take <= 64'd0;
+            perf_frontend_hold              <= 64'd0;
+            perf_id_redirect                <= 64'd0;
+            perf_wb_redirect                <= 64'd0;
+            perf_mem_exc_flush              <= 64'd0;
+        end else begin
+            perf_cpu_cycle <= perf_cpu_cycle + 64'd1;
+
+            if (wb_valid && !wb_exc_valid)
+                perf_wb_retire <= perf_wb_retire + 64'd1;
+
+            if (id_fire)
+                perf_id_fire <= perf_id_fire + 64'd1;
+
+            if (ifq_push_fire)
+                perf_ifq_push0 <= perf_ifq_push0 + 64'd1;
+
+            if (ifq_push1_fire_perf)
+                perf_ifq_push1 <= perf_ifq_push1 + 64'd1;
+
+            if (ifq_pop_fire)
+                perf_ifq_pop <= perf_ifq_pop + 64'd1;
+
+            if ((ifq_push_fire && ifq_push_is_compressed) ||
+                (ifq_push1_fire_perf && ifq_push1_is_compressed)) begin
+                perf_ifq_push_c <= perf_ifq_push_c +
+                    ((ifq_push_fire && ifq_push_is_compressed) ? 64'd1 : 64'd0) +
+                    ((ifq_push1_fire_perf && ifq_push1_is_compressed) ? 64'd1 : 64'd0);
+            end
+
+            if (!ifq_pop_valid && id_allowin && !front_end_hold)
+                perf_ifq_empty_when_id_can_take <= perf_ifq_empty_when_id_can_take + 64'd1;
+
+            if (front_end_hold)
+                perf_frontend_hold <= perf_frontend_hold + 64'd1;
+
+            if (id_redirect_valid)
+                perf_id_redirect <= perf_id_redirect + 64'd1;
+
+            if (wb_redirect_valid)
+                perf_wb_redirect <= perf_wb_redirect + 64'd1;
+
+            if (mem_new_exc_flush)
+                perf_mem_exc_flush <= perf_mem_exc_flush + 64'd1;
+        end
+    end
+
+    task perf_dump;
+    begin
+        $display("========== CPU PERF ==========");
+        $display("cycle                    = %0d", perf_cpu_cycle);
+        $display("wb_retire                = %0d", perf_wb_retire);
+        $display("id_fire                  = %0d", perf_id_fire);
+        $display("ifq_push                 = %0d", perf_ifq_push0 + perf_ifq_push1);
+        $display("ifq_push0                = %0d", perf_ifq_push0);
+        $display("ifq_push1                = %0d", perf_ifq_push1);
+        $display("ifq_pop                  = %0d", perf_ifq_pop);
+        $display("ifq_push_c               = %0d", perf_ifq_push_c);
+        $display("ifq_empty_id_can_take    = %0d", perf_ifq_empty_when_id_can_take);
+        $display("frontend_hold            = %0d", perf_frontend_hold);
+        $display("id_redirect              = %0d", perf_id_redirect);
+        $display("wb_redirect              = %0d", perf_wb_redirect);
+        $display("mem_exc_flush            = %0d", perf_mem_exc_flush);
+        $display("==============================");
+    end
+    endtask
 `endif
 
 endmodule
