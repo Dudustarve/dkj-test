@@ -9,7 +9,7 @@ OBJCOPY := ${TOOLCHAIN_PATH}objcopy
 OBJDUMP := ${TOOLCHAIN_PATH}objdump
 READELF := ${TOOLCHAIN_PATH}readelf
 
-ARCH     := rv32im
+ARCH     := rv32imc
 MABI     := ilp32
 OPTIMIZE := -O3
 CFLAGS   = -fmerge-constants -march=$(ARCH) -mabi=$(MABI) $(OPTIMIZE) \
@@ -62,7 +62,7 @@ main_d.verilog: main.elf
 # 6. ELF反汇编: output.dis 依赖 output.elf
 main.dis: main.elf
 	@echo "[反汇编] 生成反汇编文件: $@"
-	$(OBJDUMP) -D -t $< > $@
+	$(OBJDUMP) -D -t -M no-aliases $< > $@
 
 all: main_i.verilog main_d.verilog main.dis
 

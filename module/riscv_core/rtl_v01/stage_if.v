@@ -1,3 +1,4 @@
+
 `include "defines.v"
 
 // =============================================================================
@@ -16,6 +17,18 @@
 //   - BTB/RAS lookup uses the instruction PC, not the fetch word PC.
 //   - Redirects clear current-path buffered words and turn in-flight responses
 //     into stale responses that are discarded when they return.
+//
+// Performance note:
+//   - The normal aligner path consumes instruction packets from word0/word1.
+//   - Fast paths are added for responses that arrive when word0 is empty and
+//     half_sel=0:
+//       * direct32_fire: low halfword marks a 32-bit instruction. The complete
+//         word is pushed to fetch_queue immediately and is not written to word0.
+//       * direct16lo_fire: low halfword is a C instruction. The low C packet is
+//         pushed immediately, while the returned word is kept in word0 and
+//         half_sel advances to the high halfword for the next packet.
+//     These restore same-cycle response-to-fetch_queue behavior for both IM and
+//     common IMC low-half C cases.
 // =============================================================================
 
 module stage_if #(
@@ -130,8 +143,52 @@ module stage_if #(
 
     wire external_flush_event = redirect_valid || mem_new_exc_flush;
 
-    // Query predictor only for the instruction packet that can be pushed now.
-    wire inst_push_fire = inst_packet_valid && fq_push_ready && !external_flush_event;
+    // Normal buffered packet push path.
+    wire buf_push_fire = inst_packet_valid && fq_push_ready && !external_flush_event;
+
+    // A response that matches the current request stream before considering
+    // an IF-predicted redirect generated in this cycle.
+    wire cache_resp_match_no_flush =
+        mem_done && (stale_count == {STALE_W{1'b0}}) && !rm_empty &&
+        (rm_head_epoch == fetch_epoch_r);
+
+    wire cache_resp_base =
+        cache_resp_match_no_flush && !external_flush_event;
+
+    // Fast path for aligned 32-bit instructions. This is intentionally limited
+    // to the safe low-half 32-bit case. C packets and high-half 32-bit packets
+    // still use the normal word-buffer aligner path.
+    wire direct32_fire =
+        cache_resp_base &&
+        !word0_valid_r &&
+        !half_sel_r &&
+        fq_push_ready &&
+        (mem_data_i[1:0] == 2'b11);
+
+    // Fast path for a low-half compressed instruction. Unlike direct32, this
+    // still keeps the returned word in word0 because the high halfword has not
+    // been consumed yet. The next packet will start at rm_head_pc + 2.
+    wire direct16lo_fire =
+        cache_resp_base &&
+        !word0_valid_r &&
+        !half_sel_r &&
+        fq_push_ready &&
+        (mem_data_i[1:0] != 2'b11);
+
+    // Fast path for a 32-bit instruction that starts at the high halfword of
+    // word0. When the next word response arrives in this cycle, assemble the
+    // instruction immediately instead of first writing word1 and waiting one
+    // more cycle for the normal aligner path.
+    wire direct32hi_fire =
+        cache_resp_base &&
+        word0_valid_r &&
+        half_sel_r &&
+        !inst_is_compressed &&
+        !word1_valid_r &&
+        fq_push_ready &&
+        (rm_head_pc == (word0_pc_r + 32'd4));
+
+    wire inst_push_fire = buf_push_fire || direct32_fire || direct16lo_fire || direct32hi_fire;
     wire pred_redirect_fire = inst_push_fire && bp_ret_en && bp_taken;
     wire flush_event = external_flush_event || pred_redirect_fire;
 
@@ -140,19 +197,285 @@ module stage_if #(
         mem_done && ((stale_count != {STALE_W{1'b0}}) ||
                      (rm_cnt != {RM_CNT_W{1'b0}}));
 
-    wire cache_resp_valid =
-        mem_done && (stale_count == {STALE_W{1'b0}}) && !rm_empty &&
-        (rm_head_epoch == fetch_epoch_r) && !flush_event;
+    // Valid response used by the normal non-flush update path. If this same
+    // cycle generates a predicted redirect, the sequential flush branch will
+    // clear metadata and account for the returned response as drained stale.
+    wire cache_resp_valid = cache_resp_base && !pred_redirect_fire;
+
+    // Direct fast paths either consume the response immediately or store it via
+    // a special next-state path. None of them should also take the generic
+    // response-to-buffer path.
+    wire cache_resp_to_buffer =
+        cache_resp_valid && !direct32_fire && !direct16lo_fire && !direct32hi_fire;
 
     wire [STALE_W-1:0] rm_cnt_budget = {{(STALE_W-RM_CNT_W){1'b0}}, rm_cnt};
     wire [STALE_W-1:0] word_cnt_budget = {{(STALE_W-2){1'b0}}, word_valid_count};
-    wire issue_buffer_budget_ok = ((rm_cnt_budget + word_cnt_budget) < 2);
+
+    wire buf_push_releases_word =
+        buf_push_fire && !(inst_is_compressed && !half_sel_r);
+    wire direct32_releases_budget = direct32_fire;
+    // direct32hi pops one request metadata entry and keeps one live word0 entry,
+    // so total buffered occupancy decreases by one.
+    wire direct32hi_releases_budget = direct32hi_fire;
+    // direct16lo is net-neutral for this budget: it pops one request metadata
+    // entry but creates one live word0 entry, so it is intentionally not counted
+    // as releasing capacity.
+
+    wire [STALE_W-1:0] release_budget =
+        {{(STALE_W-1){1'b0}}, buf_push_releases_word} +
+        {{(STALE_W-1){1'b0}}, direct32_releases_budget} +
+        {{(STALE_W-1){1'b0}}, direct32hi_releases_budget};
+
+    wire [STALE_W-1:0] budget_after_consume =
+        rm_cnt_budget + word_cnt_budget - release_budget;
+
+    wire issue_buffer_budget_ok = (budget_after_consume < 2);
 
     wire issue_ok =
         !rst && !external_flush_event && !pred_redirect_fire && !fetch_block &&
         !mem_busy && !rm_full && issue_buffer_budget_ok;
 
     wire issue_fire = issue_ok;
+
+`ifdef SIM_PERF
+    reg [63:0] perf_cycle;
+    reg [63:0] perf_issue_fire;
+    reg [63:0] perf_inst_push;
+    reg [63:0] perf_buf_push;
+    reg [63:0] perf_direct32_fire;
+    reg [63:0] perf_direct16lo_fire;
+    reg [63:0] perf_direct32hi_fire;
+    reg [63:0] perf_mem_done;
+    reg [63:0] perf_cache_resp_valid;
+    reg [63:0] perf_cache_resp_to_buffer;
+    reg [63:0] perf_stale_resp;
+    reg [63:0] perf_budget_block;
+    reg [63:0] perf_mem_busy_block;
+    reg [63:0] perf_rm_full_block;
+    reg [63:0] perf_fq_full_block;
+    reg [63:0] perf_cross_word_wait;
+    reg [63:0] perf_wait_response;
+    reg [63:0] perf_pred_redirect;
+    reg [63:0] perf_external_flush;
+    reg [63:0] perf_direct_32_opportunity;
+    reg [63:0] perf_direct_16lo_opportunity;
+    reg [63:0] perf_direct_32hi_opportunity;
+    reg [63:0] perf_resp_drop_pred_flush;
+    reg [63:0] perf_resp_drop_ext_flush;
+
+    wire sim_budget_block =
+        !rst &&
+        !external_flush_event &&
+        !pred_redirect_fire &&
+        !fetch_block &&
+        !mem_busy &&
+        !rm_full &&
+        !issue_buffer_budget_ok;
+
+    wire sim_mem_busy_block =
+        !rst &&
+        !external_flush_event &&
+        !pred_redirect_fire &&
+        !fetch_block &&
+        mem_busy;
+
+    wire sim_rm_full_block =
+        !rst &&
+        !external_flush_event &&
+        !pred_redirect_fire &&
+        !fetch_block &&
+        !mem_busy &&
+        rm_full;
+
+    wire sim_fq_full_block =
+        !rst &&
+        !external_flush_event &&
+        ((inst_packet_valid && !fq_push_ready) ||
+         (cache_resp_base && !word0_valid_r && !half_sel_r && !fq_push_ready) ||
+         (cache_resp_base && word0_valid_r && half_sel_r && !inst_is_compressed &&
+          !word1_valid_r && !fq_push_ready));
+
+    wire sim_cross_word_wait =
+        !rst &&
+        inst_need_next_word &&
+        !word1_valid_r &&
+        !external_flush_event;
+
+    wire sim_wait_response =
+        !rst &&
+        !word0_valid_r &&
+        !rm_empty &&
+        !external_flush_event;
+
+    wire sim_direct_32_opportunity =
+        cache_resp_base &&
+        !word0_valid_r &&
+        !half_sel_r &&
+        fq_push_ready &&
+        (mem_data_i[1:0] == 2'b11);
+
+    wire sim_direct_16lo_opportunity =
+        cache_resp_base &&
+        !word0_valid_r &&
+        !half_sel_r &&
+        fq_push_ready &&
+        (mem_data_i[1:0] != 2'b11);
+
+    wire sim_direct_32hi_opportunity =
+        cache_resp_base &&
+        word0_valid_r &&
+        half_sel_r &&
+        !inst_is_compressed &&
+        !word1_valid_r &&
+        fq_push_ready &&
+        (rm_head_pc == (word0_pc_r + 32'd4));
+
+    // Response matched current epoch but is thrown away by a predicted redirect
+    // generated by a buffered packet in the same cycle. Direct32 is not counted
+    // as dropped because that response is actually pushed to fetch_queue.
+    wire sim_resp_drop_pred_flush =
+        cache_resp_match_no_flush &&
+        !external_flush_event &&
+        pred_redirect_fire &&
+        !direct32_fire &&
+        !direct16lo_fire &&
+        !direct32hi_fire;
+
+    wire sim_resp_drop_ext_flush =
+        cache_resp_match_no_flush && external_flush_event;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            perf_cycle                <= 64'd0;
+            perf_issue_fire           <= 64'd0;
+            perf_inst_push            <= 64'd0;
+            perf_buf_push             <= 64'd0;
+            perf_direct32_fire        <= 64'd0;
+            perf_direct16lo_fire      <= 64'd0;
+            perf_direct32hi_fire      <= 64'd0;
+            perf_mem_done             <= 64'd0;
+            perf_cache_resp_valid     <= 64'd0;
+            perf_cache_resp_to_buffer <= 64'd0;
+            perf_stale_resp           <= 64'd0;
+            perf_budget_block         <= 64'd0;
+            perf_mem_busy_block       <= 64'd0;
+            perf_rm_full_block        <= 64'd0;
+            perf_fq_full_block        <= 64'd0;
+            perf_cross_word_wait      <= 64'd0;
+            perf_wait_response        <= 64'd0;
+            perf_pred_redirect        <= 64'd0;
+            perf_external_flush       <= 64'd0;
+            perf_direct_32_opportunity <= 64'd0;
+            perf_direct_16lo_opportunity <= 64'd0;
+            perf_direct_32hi_opportunity <= 64'd0;
+            perf_resp_drop_pred_flush <= 64'd0;
+            perf_resp_drop_ext_flush  <= 64'd0;
+        end else begin
+            perf_cycle <= perf_cycle + 64'd1;
+
+            if (issue_fire)
+                perf_issue_fire <= perf_issue_fire + 64'd1;
+
+            if (inst_push_fire)
+                perf_inst_push <= perf_inst_push + 64'd1;
+
+            if (buf_push_fire)
+                perf_buf_push <= perf_buf_push + 64'd1;
+
+            if (direct32_fire)
+                perf_direct32_fire <= perf_direct32_fire + 64'd1;
+
+            if (direct16lo_fire)
+                perf_direct16lo_fire <= perf_direct16lo_fire + 64'd1;
+
+            if (direct32hi_fire)
+                perf_direct32hi_fire <= perf_direct32hi_fire + 64'd1;
+
+            if (mem_done)
+                perf_mem_done <= perf_mem_done + 64'd1;
+
+            if (cache_resp_valid)
+                perf_cache_resp_valid <= perf_cache_resp_valid + 64'd1;
+
+            if (cache_resp_to_buffer)
+                perf_cache_resp_to_buffer <= perf_cache_resp_to_buffer + 64'd1;
+
+            if (mem_done && stale_count != {STALE_W{1'b0}})
+                perf_stale_resp <= perf_stale_resp + 64'd1;
+
+            if (sim_budget_block)
+                perf_budget_block <= perf_budget_block + 64'd1;
+
+            if (sim_mem_busy_block)
+                perf_mem_busy_block <= perf_mem_busy_block + 64'd1;
+
+            if (sim_rm_full_block)
+                perf_rm_full_block <= perf_rm_full_block + 64'd1;
+
+            if (sim_fq_full_block)
+                perf_fq_full_block <= perf_fq_full_block + 64'd1;
+
+            if (sim_cross_word_wait)
+                perf_cross_word_wait <= perf_cross_word_wait + 64'd1;
+
+            if (sim_wait_response)
+                perf_wait_response <= perf_wait_response + 64'd1;
+
+            if (pred_redirect_fire)
+                perf_pred_redirect <= perf_pred_redirect + 64'd1;
+
+            if (external_flush_event)
+                perf_external_flush <= perf_external_flush + 64'd1;
+
+            if (sim_direct_32_opportunity)
+                perf_direct_32_opportunity <= perf_direct_32_opportunity + 64'd1;
+
+            if (sim_direct_16lo_opportunity)
+                perf_direct_16lo_opportunity <= perf_direct_16lo_opportunity + 64'd1;
+
+            if (sim_direct_32hi_opportunity)
+                perf_direct_32hi_opportunity <= perf_direct_32hi_opportunity + 64'd1;
+
+            if (sim_resp_drop_pred_flush)
+                perf_resp_drop_pred_flush <= perf_resp_drop_pred_flush + 64'd1;
+
+            if (sim_resp_drop_ext_flush)
+                perf_resp_drop_ext_flush <= perf_resp_drop_ext_flush + 64'd1;
+        end
+    end
+
+    task perf_dump;
+    begin
+        $display("========== STAGE_IF PERF ==========");
+        $display("cycle                  = %0d", perf_cycle);
+        $display("issue_fire             = %0d", perf_issue_fire);
+        $display("inst_push              = %0d", perf_inst_push);
+        $display("buf_push               = %0d", perf_buf_push);
+        $display("direct32_fire          = %0d", perf_direct32_fire);
+        $display("direct16lo_fire        = %0d", perf_direct16lo_fire);
+        $display("direct32hi_fire        = %0d", perf_direct32hi_fire);
+        $display("mem_done               = %0d", perf_mem_done);
+        $display("cache_resp_valid       = %0d", perf_cache_resp_valid);
+        $display("cache_resp_to_buffer   = %0d", perf_cache_resp_to_buffer);
+        $display("stale_resp             = %0d", perf_stale_resp);
+        $display("budget_block           = %0d", perf_budget_block);
+        $display("mem_busy_block         = %0d", perf_mem_busy_block);
+        $display("rm_full_block          = %0d", perf_rm_full_block);
+        $display("fq_full_block          = %0d", perf_fq_full_block);
+        $display("cross_word_wait        = %0d", perf_cross_word_wait);
+        $display("wait_response          = %0d", perf_wait_response);
+        $display("pred_redirect          = %0d", perf_pred_redirect);
+        $display("external_flush         = %0d", perf_external_flush);
+        $display("direct_32_opportunity  = %0d", perf_direct_32_opportunity);
+        $display("direct_16lo_opportunity= %0d", perf_direct_16lo_opportunity);
+        $display("direct_32hi_opportunity= %0d", perf_direct_32hi_opportunity);
+        $display("resp_drop_pred_flush   = %0d", perf_resp_drop_pred_flush);
+        $display("resp_drop_ext_flush    = %0d", perf_resp_drop_ext_flush);
+        $display("===================================");
+    end
+    endtask
+`endif
+
     wire [`InstAddrBus] issue_word_pc = {pc_i[31:2], 2'b00};
     wire [`InstAddrBus] issue_next_pc = issue_word_pc + 32'd4;
 
@@ -181,7 +504,7 @@ module stage_if #(
         half_sel_n = half_sel_r;
         frontend_next_inst_pc_n = frontend_next_inst_pc_r;
 
-        if (inst_push_fire) begin
+        if (buf_push_fire) begin
             frontend_next_inst_pc_n = inst_next_pc;
 
             if (inst_is_compressed && !half_sel_r) begin
@@ -204,7 +527,34 @@ module stage_if #(
             end
         end
 
-        if (cache_resp_valid) begin
+        if (direct32_fire) begin
+            // The response is consumed directly and does not enter word0.
+            frontend_next_inst_pc_n = rm_head_pc + 32'd4;
+        end
+
+        if (direct16lo_fire) begin
+            // Push low-half C immediately, but keep the word because the high
+            // halfword is still the next instruction halfword to be consumed.
+            word0_valid_n = 1'b1;
+            word0_pc_n = rm_head_pc;
+            word0_data_n = mem_data_i;
+            word1_valid_n = 1'b0;
+            half_sel_n = 1'b1;
+            frontend_next_inst_pc_n = rm_head_pc + 32'd2;
+        end
+
+        if (direct32hi_fire) begin
+            // Push {new_word[15:0], old_word[31:16]} immediately. The new word
+            // becomes current, with its low halfword already consumed.
+            word0_valid_n = 1'b1;
+            word0_pc_n = rm_head_pc;
+            word0_data_n = mem_data_i;
+            word1_valid_n = 1'b0;
+            half_sel_n = 1'b1;
+            frontend_next_inst_pc_n = rm_head_pc + 32'd2;
+        end
+
+        if (cache_resp_to_buffer) begin
             if (!word0_valid_n) begin
                 word0_valid_n = 1'b1;
                 word0_pc_n = rm_head_pc;
@@ -241,14 +591,19 @@ module stage_if #(
                 mem_addr_o = issue_word_pc;
             end
 
-            if (inst_packet_valid && fq_push_ready && !external_flush_event) begin
+            if (inst_push_fire) begin
                 bp_fetch_en = 1'b1;
-                bp_fetch_pc = inst_pc;
+                bp_fetch_pc = direct32hi_fire ? inst_pc :
+                              ((direct32_fire || direct16lo_fire) ? rm_head_pc : inst_pc);
 
                 fq_push_valid = 1'b1;
-                fq_push_pc = inst_pc;
-                fq_push_inst = inst_raw;
-                fq_push_is_compressed = inst_is_compressed;
+                fq_push_pc = direct32hi_fire ? inst_pc :
+                             ((direct32_fire || direct16lo_fire) ? rm_head_pc : inst_pc);
+                fq_push_inst = direct32hi_fire ? {mem_data_i[15:0], word0_data_r[31:16]} :
+                               (direct32_fire ? mem_data_i :
+                               (direct16lo_fire ? {16'b0, mem_data_i[15:0]} : inst_raw));
+                fq_push_is_compressed = direct16lo_fire ? 1'b1 :
+                                        ((direct32_fire || direct32hi_fire) ? 1'b0 : inst_is_compressed);
                 fq_push_pred_en = bp_ret_en;
                 fq_push_pred_taken = bp_taken;
                 fq_push_pred_target = bp_ret_pc;
@@ -357,8 +712,8 @@ module stage_if #(
         if (!rst) begin
             if (mem_re && (mem_addr_o[1:0] != 2'b00))
                 $display("ASSERTION FAIL [stage_if]: icache request is not word aligned.");
-            if (cache_resp_valid && word0_valid_n && word1_valid_n &&
-                word0_valid_r && word1_valid_r && !inst_push_fire)
+            if (cache_resp_to_buffer && word0_valid_n && word1_valid_n &&
+                word0_valid_r && word1_valid_r && !buf_push_fire)
                 $display("ASSERTION FAIL [stage_if]: fetch word buffer overflow risk.");
             if (mem_done && stale_count == 0 && rm_empty && !flush_event)
                 $display("ASSERTION FAIL [stage_if]: mem_done with no matching request.");

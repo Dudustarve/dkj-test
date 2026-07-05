@@ -14,6 +14,7 @@
     //`define PMU_EN
 `endif
 
+`define SIM_PERF
 //==================  Instruction opcode in RISC-V ================== 
 `define OP_LUI      7'b0110111
 `define OP_AUIPC    7'b0010111

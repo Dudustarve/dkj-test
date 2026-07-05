@@ -55,7 +55,16 @@ task wait_fence(input integer value);
         #1;
     end
 endtask
-
+`ifdef SIM_PERF
+task dump_perf;
+begin
+    $display("\n\n========== PERF DUMP AT %t ==========", $time);
+    tbtop.U_CHIP_TOP.u_riscv_core.u_riscv_cpu.perf_dump();
+    tbtop.U_CHIP_TOP.u_riscv_core.u_riscv_cpu.stage_if0.perf_dump();
+    $display("=====================================\n\n");
+end
+endtask
+`endif
 always @(posedge display_trigger) begin
     #1 $write("%c", IO_WDATA);
 end
@@ -82,14 +91,19 @@ end*/
 initial begin
     wait_fence(32'hDEADBEEF);
     wait_fence(32'hDEADBEEF);
-
+`ifdef SIM_PERF
+    dump_perf();
+`endif
     TEST_PASS;
 end
 
 // 超时检测
 initial begin
-    #20ms;
+    #30ms;
     $display("\n----------------------------------------\n");
     $display("\t Timeout Error !!!!\n");
+    `ifdef SIM_PERF
+    dump_perf();
+    `endif
     TEST_FAIL;
 end
